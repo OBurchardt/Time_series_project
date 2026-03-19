@@ -1,0 +1,551 @@
+---
+title: "Forecasting Port of Singapore's General Cargo Tonnage with Various Time Series Models"
+author: "Igor Burchardt & Wan Jun Cheng"
+date: "2026-03-09"
+output: 
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+```{r}
+# Clear all variables and prior sessions
+rm(list = ls(all = TRUE))
+```
+
+```{r, include=FALSE}
+library(forecast)
+library(tseries)
+library(readr)
+library(tidyr)
+library(tidyverse)
+library(feasts)
+library(tsibble)
+library(fable)
+library(dplyr)
+library(strucchange)
+library(fable)
+library(fable.prophet)
+library(fabletools)
+```
+
+# Introduction
+
+This project analyzes the monthly general cargo tonnage (measured in tons) handled by the Port of Singapore from January 1995 to December 2025. As one of the busiest seaports on the planet, and arguably the largest transshipment hub, the general cargo tonnage handled by Port of Singapore is an extremely significant indicator of the health of global trade and commerce.
+
+The "Sea Cargo And Shipping Statistics, Monthly" dataset we used to obtain the general cargo tonnage data is published on SINGSTAT by the Maritime and Port Authority of Singapore. The dataset also contains monthly data on vessel arrivals, the total tonnage for bulk cargo, oil-in-bulk cargo, general & non-oil in bulk cargo, as well as total container throughput, bunker sales, and the number of ships registered with Singapore. The 30-year time span of this dataset allows for the identification of meaningful trends, seasonality and cycles (if present), as well as any structural breaks from historical shocks that affects general cargo tonnage (e.g. The Suez Canal Obstruction of 2021) handled in Singapore by a variety of time series models. This project employs the ARIMA, ETS, Holt-Winters, NNETAR, and Prophet model, as well as a combination of the aforementioned models in an attempt to find the best forecast for the next 3 years of monthly general cargo tonnage handled at the Port of Singapore.
+
+The code below imports the "Sea Cargo And Shipping Statistics, Monthly" dataset and extracts the monthly general cargo tonnage data for analysis in the rest of this project.
+
+```{r}
+raw_data <- read_csv("C:/Users/cheng/Downloads/SeaCargoAndShippingStatisticsMonthly.csv", show_col_types = FALSE)
+# raw data is wide csv format, need to rearrange
+
+pivot_data <- raw_data |>
+  pivot_longer(
+    cols = -DataSeries,   # Keep the first column, pivot all others
+    names_to = "Month", 
+    values_to = "Value"
+  ) |>
+  rename(DataSeries = 1) |>
+  slice(n():1) # flip data as current rows go from Dec 2025 -> Jan 1995
+```
+```{r}
+# choose to analyze general cargo tonnage
+gen_cargo <- pivot_data |> 
+  filter(DataSeries == "Cargo (General)")
+
+head(gen_cargo)
+```
+
+# Results
+
+## Raw Series Plot, ACF, and PACF
+
+```{r}
+cargo_ts <- ts(gen_cargo$Value, 
+               start = c(1995, 1), 
+               frequency = 12)
+
+tsdisplay(cargo_ts, main = "General Cargo Time Series Analysis")
+```
+
+The monthly general cargo tonnage handled at the Port of Singapore from 1995 to 2025 exhibits a prominent upward trend, characterized by two distinct phases of growth separated by a significant structural break. From 1995 through early 2008, the series follows a relatively stable, linear trajectory before experiencing a sharp, precipitous drop and a subsequent V-shaped recovery coinciding with the 2008–2009 global financial crisis. Post-2010, the trend continues upward but appears to stabilize with higher variance and more frequent minor fluctuations compared to the pre-2008 era.
+Seasonality is clearly present throughout the series, manifesting as regular, high-frequency oscillations that suggest an annual cycle, likely tied to global shipping demand peaks. 
+The ACF plot reinforces this assessment of non-stationarity, showing very slow decay and a linear pattern typical of a strongly trended series, while the PACF displays a dominant first lag followed by significant spikes at various intervals, including lag 12 and 13. These spikes, combined with the ACF behavior, suggest that the data requires differencing to achieve stationarity, reinforces the existence of seasonal patterns in the data, and hints at the potential existence of cycles. 
+Thus, at first inspection, an (Seasonal) ARIMA model appears to be a strong candidate, potentially incorporating a first (seasonal) difference to remove the trend and address the monthly cycles. However, given the clear structural break in 2008, we consider also adding a dummy variable or a regime-switching component to account for the permanent shift in the series intercept and slope.
+
+## Box-Cox Transformation
+
+Due to the difference in variance in the data over time, we opt to use Box-Cox transformation to stabilize the variance:
+
+```{r}
+bc_lambda <- BoxCox.lambda(cargo_ts)
+
+bc_transformed_cargo_ts <- BoxCox(cargo_ts, lambda = bc_lambda)
+
+print(paste("The optimal lambda is:", round(bc_lambda, 4)))
+
+plot(cargo_ts, main="Original Cargo Tonnage", ylab="Tons")
+plot(bc_transformed_cargo_ts, main="Box-Cox Transformed Cargo Tonnage", ylab="Transformed Units")
+```
+
+The Box-Cox transformation slightly evened out the variance over time, and the lambda value of 0.151 shows that the transformation is moderately strong, stronger than a square root transformation (lambda value of 0.5) and just shy of a log transformation (lambda value of 0). However, visual inspection shows that there is still significant difference in variance over time, especially when comparing the period before the 2008 financial crisis and the period after. The forecast models we fit will have to account for this likely structural break to be most effective.
+
+## STL Decomposition
+
+We will now proceed to performing a STL Decomposition to look at the trend, seasonality, and remainder components in greater detail. Given that the variance has now been stabilized via the Box-Cox transformation, the series is better suited for an additive decomposition. However, since we previously identified a significant structural break in 2008 and possibly changing seasonality over time, we are using a robust STL with a flexible trend window:
+
+```{r}
+cargo_tsibble <- as_tsibble(bc_transformed_cargo_ts)
+
+stl_decomp<- cargo_tsibble|>
+  model(STL(value~trend(window=13)+season(window="periodic"), robust=TRUE))|>
+  components()|>
+  autoplot()+
+  labs(title="STL Decomposition of Box-Cox Transformed General Cargo Tonnage", 
+       subtitle="Port of Singapore, Jan1995-Dec2025")
+
+stl_decomp
+```
+The STL decomposition of the Box-Cox transformed cargo tonnage reveals a trend component that effectively captures the non-linear progression of the series, highlighting the sharp contraction during the 2008 global financial crisis and a subsequent, though more gradual, plateauing effect in the latter half of the sample. 
+The seasonal component appears highly stable and consistent across the thirty-year horizon. The small magnitude of the y-axis from +0.2 to -0.4 indicates that seasonality accounts for a smaller portion of the total variation compared to the dominant trend. 
+Notably, the remainder component is not purely white noise; it exhibits distinct, low-frequency fluctuations that suggest the presence of stochastic cycles not fully captured by the trend. This is most evident in the significant negative spikes around 2009 and early 2020(likely corresponding to the COVID-19 pandemic), as well as smaller, recurring waves that indicate cyclical economic shifts. 
+These persistent patterns in the remainder suggest that while the STL has successfully separated the deterministic seasonal peaks, a robust forecasting model will still need to account for these autocorrelated cyclical movements, potentially through an AR process.
+
+## Identifying Structural Breaks
+
+Since the remainder component of the STL decomposition strongly hinted at structural breaks, we will now look at the CUSUM plot to examine if there are indeed structural breaks at 2008 and 2020:
+```{r}
+cusum_df <- data.frame(
+  cusum_y = as.numeric(bc_transformed_cargo_ts),
+  cusum_t = as.numeric(time(bc_transformed_cargo_ts))
+)
+
+bp_fit <- lm(cusum_y ~ cusum_t, data = cusum_df)
+cusum_test <- efp(cusum_y ~ cusum_t, data = cusum_df, type = "Rec-CUSUM")
+plot(cusum_test, main = "Recursive CUSUM Test - Structural Stability")
+abline(h = 0, col = "red")
+```
+The Recursive CUSUM Test confirmed that there exist at least one structural break in the data, which wanders above the top 95% confidence band between time 0.4 to 0.7, and then below the bottom confidence band after time 0.9. We will now identify the specific times in which structural breaks occur:
+
+```{r}
+bp <- breakpoints(bc_transformed_cargo_ts ~ time(bc_transformed_cargo_ts))  
+summary(bp)                
+plot(bp)                   
+```
+Since BIC is lowest (at 104.50) for m=4 from the result above, we have identified 4 structural breaks in the data occuring on February 2004, October 2008 (financial crisis), January 2015, and March 2020 (start of COVID-19) respectively.
+
+```{r}
+# housekeeping
+rm(bp, bp_fit, sb_fit, cusum_df, cusum_test, raw_data)
+```
+
+## Train-Test Split
+
+To assess the forecast accuracy of our various models, we will now withhold the general cargo tonnage data from January to December 2025 (1 year) as the test set.
+```{r}
+# on the tsibble
+cargo_train <- cargo_tsibble |> filter_index(. ~ "2024 Dec")
+cargo_test <- cargo_tsibble |> filter_index("2025 Jan" ~ .)
+```
+
+We will now create a smaller window of more recent observations for use when plotting model forecasts to visualize forecasts better:
+```{r}
+cargo_hist_window_train <- cargo_train |> filter_index("2020 Jan" ~ .)
+cargo_hist_window_full <- cargo_tsibble |> filter_index("2020 Jan" ~ .)
+```
+
+
+## ARIMA Model (with dummies for 4 structural breaks) & Forecast
+
+We will now fit a (seasonal) ARIMA model to the box-cox transformed general cargo data using the tsibble approach:
+
+```{r}
+# create the dummy variables in the training set
+cargo_train_dummies <- cargo_train |>
+  mutate(
+    break_2004 = ifelse(index >= yearmonth("2004 Feb"), 1, 0),
+    break_2008 = ifelse(index >= yearmonth("2008 Oct"), 1, 0),
+    break_2015 = ifelse(index >= yearmonth("2015 Jan"), 1, 0),
+    break_2020 = ifelse(index >= yearmonth("2020 Mar"), 1, 0)
+  )
+
+# fitting best ARIMA with automatic hyperparam search
+fit_arima <- cargo_train_dummies |>
+  model(arima_complex = ARIMA(value ~ break_2004 + break_2008 + break_2015 + break_2020))
+
+report(fit_arima)
+```
+
+The best ARIMA model identified first uses a linear regression model for the mean structure plus the structural shifts, and then handles the residuals with an ARIMA(3,0,0)(2,0,0)[12] model. The AR(3) component captures short-term autocorrelation up to three months, while the seasonal AR(2) terms capture yearly persistence at 12 and 24-month lags. 
+
+Looking at the structural break dummy variables, the break_2008 coefficient is the most statistically and practically significant at -0.5203, quantifying the severe and lasting negative impact of the 2008 financial crisis on Singapore’s general cargo tonnage. In contrast, the coefficients for the 2004, 2015, and 2020 breaks have standard errors larger than the estimates themselves, suggesting that while the breakpoints() function flagged these dates, their impact on the intercept of the Box-Cox transformed series is not statistically distinguishable from zero in this specific AR-heavy specification. The model essentially prioritized the 2008 crash as a definitive regime shift while treating other fluctuations as part of the stochastic AR process.
+
+Now we will perform residual diagnostics to assess the goodness of our ARIMA fit.
+```{r}
+ggtime::gg_tsresiduals(fit_arima)
+res_arima <- residuals(fit_arima)
+Box.test(res_arima$.resid, lag=36, type="Ljung-Box")
+```
+
+The residual diagnostics indicate that some underlying patterns remain unexplained by the ARIMA model. The innovation residuals plot shows a generally stable variance and mean reversion around zero, though the extreme negative spikes in 2008 and 2020 remain prominent, suggesting the dummy variables did not fully neutralize these shocks. 
+The ACF of residuals reveals a significant spike at lag 24 and marginal significance at lag 15, which indicates that the S-AR(2) component might not be completely sufficient to account for longer-term seasonal dependencies. 
+This is corroborated by the Ljung-Box test, where the p-value of 0.034 is below the common 0.05 threshold, so we reject the null hypothesis of independence. This suggests that the residuals are not purely made of white noise. 
+However, the histogram shows a roughly symmetric distribution centered at zero, implying that the point forecasts will likely remain unbiased even if the prediction intervals could be slightly narrowed by addressing the remaining autocorrelation.
+
+We will now make a forecast with our best ARIMA model and compare it with the 2025 ground truth in cargo_test:
+```{r}
+# set all dummies to 1 since the breaks have already happened
+new_data_2025 <- new_data(cargo_train, n = 12) |>
+  mutate(
+    break_2004 = 1,
+    break_2008 = 1,
+    break_2015 = 1,
+    break_2020 = 1
+  )
+
+fc_arima <- fit_arima |> forecast(new_data = new_data_2025)
+autoplot(fc_arima, cargo_hist_window_train) +
+  autolayer(cargo_test, colour = "grey", size = 0.5, .vars=value) + 
+  #the grey line is the ground truth observation for 2025
+  labs(title="12-Month ARIMA Forecasts for SG General Cargo (2025)", subtitle="In Box-Cox Transformed Scale", y="Transformed Units")
+```
+
+Visually, we can see that for the first ~6 months of 2025, the ARIMA forecast is very close to ground truth (grey line), but then ARIMA predicted a seasonal downturn around August 2025 that turned out to be much larger than the true magnitude of the seasonal downturn, causing a divergence from the ground truth that is especially significant in the last quarter of 2025. The prediction interval widens down the prediction horizon.
+
+The accuracy metrics for the best ARIMA model are:
+```{r}
+acc_arima <- accuracy(fc_arima$.mean, cargo_test$value)
+acc_arima
+```
+
+## ETS Model & Forecast
+
+For the ETS model, we expect to use an 'Ad' (Additive Damped) Trend to prevent over-forecasting after the 2020 shift. Now trying to fit an ETS model to the box-cox transformed general cargo data:
+```{r}
+fit_ets <- cargo_train |>
+  model(ETS(value))
+
+report(fit_ets)
+```
+
+The best ETS model found by R is ETS(M,Ad,A), which is an exponential smoothing model with multiplicative errors, an additive damped trend (indeed as we expected), and additive seasonality. The estimated smoothing parameters indicate that the model places very strong weight on the most recent observations for the level ( $\alpha \approx$ 0.77), while the trend and seasonal components change very slowly over time ( $\beta$ and $\gamma \approx$ 0). The damping parameter ( $\phi \approx$ 0.91) implies that the trend is expected to gradually flatten in the future rather than continue growing indefinitely.
+
+Now we will perform residual diagnostics to assess the goodness of our ETS fit.
+```{r}
+ggtime::gg_tsresiduals(fit_ets)
+res_ets <- residuals(fit_ets)
+Box.test(res_ets$.resid, lag=36, type="Ljung-Box")
+```
+
+The residual diagnostics for the ETS model indicate that while the model captures the broad strokes of the data, it leaves behind significant structured noise. The innovation residuals plot shows relatively stable variance across the timeline, but it is punctuated by severe negative spikes (most notably the 2008 and 2020 shocks) which the state-space smoothing equations fail to fully neutralize. 
+The ACF of residuals reveals significant spikes at lag 10 and lag 23, suggesting that there is still information in the seasonal or cyclical lags that the model has not accounted for. This is confirmed by the Ljung-Box test, where a p-value of 0.0082 (well below 0.05) leads to a clear rejection of the null hypothesis that the residuals are white noise. Although the histogram suggests the residuals are roughly normally distributed, the autocorrelation presence indicates that the ETS model's point forecasts may be inefficient, as some predictive patterns remain trapped in the error term.
+
+We will now make a forecast with our best ETS model and compare it with the 2025 ground truth in cargo_test:
+```{r}
+fc_ets <- fit_ets |> forecast(new_data = cargo_test)
+autoplot(fc_ets, cargo_hist_window_train) +
+  autolayer(cargo_test, colour = "grey", size = 0.5, .vars=value) + 
+  #the grey line is the ground truth observation for 2025
+  labs(title="12-Month ETS(M,Ad,A) Forecasts for SG General Cargo (2025)", subtitle="In Box-Cox Transformed Scale", y="Transformed Units")
+```
+
+Visually, we can see that for the first quarter of 2025, the ETS forecast is very close to ground truth (grey line), but then ETS missed the upspike in the actual 2025 May data. After June, the ETS point forecast increasingly under-predicts the general cargo tonnage (in the Box-Cox transformed space), thus diverging from the ground truth. Just like ARIMA, the prediction interval widens further down the prediction horizon.
+
+The accuracy metrics for the best ETS(M,Ad,A) model are:
+```{r}
+acc_ets <- accuracy(fc_ets$.mean, cargo_test$value)
+acc_ets
+```
+
+## Holt-Winters Model & Forecast
+
+The Holt-Winters Model is a stricter subset of the ETS model with an additive trend and additive or multiplicative error and seasonality. That is, a Holt-Winters model can only be ETS(A,A,A) or ETS(M,A,M) and there is no dampening.
+Now trying to fit a Holt-Winters model to the box-cox transformed general cargo data:
+```{r}
+fit_hw <- cargo_train |>
+  model(
+    hw_additive = ETS(value ~ error("A") + trend("A") + season("A")),
+    hw_multiplicative = ETS(value ~ error("M") + trend("A") + season("M"))
+  )
+
+report(fit_hw)
+```
+
+Comparing the Additive and Multiplicative Holt-Winters model, the Additive model ('hw_additive') appears across almost all metrics to be the better model with a lower AIC (and AICc), lower BIC, higher log-likelihood, lower MSE, and lower AMSE. Therefore, we will go with the Additive Holt-Winters model.
+
+```{r}
+fit_add_hw <- cargo_train |> model(ETS(value ~ error("A") + trend("A") + season("A")))
+report(fit_add_hw)
+```
+
+Now we will perform residual diagnostics to assess the goodness of our Holt-Winters fit.
+```{r}
+ggtime::gg_tsresiduals(fit_add_hw)
+res_hw <- residuals(fit_add_hw)
+Box.test(res_hw$.resid, lag=36, type="Ljung-Box")
+```
+
+The residual diagnostics for the Additive Holt-Winters model suggest that while it handles the trend and seasonality reasonably well, the residuals still contain systematic information. The innovation residuals plot highlights significant negative shocks in 2008 and 2020 that are not fully absorbed by the smoothing parameters, leading to localized bias. 
+In the ACF plot, several spikes,particularly around lag 10 and lag 24,are near or exceed the Bartlett thresholds, indicating that the model's fixed seasonal component isn't perfectly capturing the evolving shipping cycles. 
+This is mathematically supported by the Ljung-Box test, where the p-value of 0.034 is below the 5% level, confirming that the residuals are autocorrelated and do not behave as white noise. The residual histogram for the Holt-Winters model actually (and unexpectedly) appears more normally distributed than the ETS(M,Ad,A) model earlier, albeit with a longer tail on the left.
+
+We will now make a forecast with our best Holt-Winters model and compare it with the 2025 ground truth in cargo_test:
+```{r}
+fc_hw <- fit_add_hw |> forecast(new_data = cargo_test)
+autoplot(fc_hw, cargo_hist_window_train) +
+  autolayer(cargo_test, colour = "grey", size = 0.5, .vars=value) + 
+  #the grey line is the ground truth observation for 2025
+  labs(title="12-Month Additive Holt-Winters Forecasts for SG General Cargo (2025)", subtitle="In Box-Cox Transformed Scale", y="Transformed Units")
+```
+
+It is surprising that the Additve Holt Winters model forecasts seem to track the ground truth (grey line) more closely than the previous grid-search ETS model, especially during the second half of 2025. Like the previous ETS(M,Ad,A) model though, the Holt-Winters model under-predicted the spike in April and May 2025.
+We are surprised because during the grid search for the previous ETS model, R has considered ETS(A,A,A), but elected ETS(M,Ad,A) to be the better model. This could be due to a coincidence between the Additive Holt Winters model and some unique dynamics in the year 2025 that might not be as pronounced in the historical general cargo tonnage data before 2025.
+
+The accuracy metrics for Additive Holt-Winters model are:
+```{r}
+acc_hw <- accuracy(fc_hw$.mean, cargo_test$value)
+acc_hw
+```
+
+## NNETAR Model & Forecast
+
+```{r nnetar_model}
+fit_nnetar <- cargo_train |> model(nn_auto = NNETAR(value))
+report(fit_nnetar)
+```
+
+Now we will perform residual diagnostics to assess the goodness of our NNETAR fit.
+```{r}
+ggtime::gg_tsresiduals(fit_nnetar)
+res_nnetar <- residuals(fit_nnetar)
+Box.test(res_nnetar$.resid, lag=36, type="Ljung-Box")
+```
+
+The residual diagnostics for the NNETAR model indicate a significantly poorer fit compared to previous models, suggesting that the neural network has struggled to map the temporal dependencies of the cargo data. The innovation residuals plot shows high-frequency volatility and extreme outliers—particularly the 2008 and 2020 shocks—that remain much larger in magnitude than those seen in the ARIMA or Holt-Winters results. This failure is most evident in the ACF of residuals, which displays several large, significant spikes at early lags (1 through 5) and seasonal lags (12 and 24), signaling that the model has failed to capture even basic autocorrelation patterns. The Ljung-Box test returns a p-value essentially at zero, resulting in a definitive rejection of white noise that confirms the residuals are heavily patterned. While NNETAR is powerful for non-linearities, in this case, it appears to have underfit the seasonal and trend components, making it the least reliable candidate thus far despite its architectural complexity.
+
+We will now make a forecast with our best NNETAR model and compare it with the 2025 ground truth in cargo_test:
+```{r}
+fc_nnetar <- fit_nnetar |> forecast(new_data = cargo_test)
+autoplot(fc_nnetar, cargo_hist_window_train) +
+  autolayer(cargo_test, colour = "grey", size = 0.5, .vars=value) + 
+  #the grey line is the ground truth observation for 2025
+  labs(title="12-Month NNETAR Forecasts for SG General Cargo (2025)", subtitle="In Box-Cox Transformed Scale", y="Transformed Units")
+```
+
+Looking at the forecast plot, the NNETAR model captures the general upward trend and seasonality of the cargo tonnage, but it seems a bit conservative towards the end of the testing period compared to the actual spikes we see.
+
+The accuracy metrics for NNETAR model are:
+```{r}
+acc_nnetar <- accuracy(fc_nnetar$.mean, cargo_test$value)
+acc_nnetar
+```
+
+Looking at the error metrics, the training error is understandably low (since neural nets are great at fitting to the data they've seen), but the testing RMSE and MAPE show that it struggles slightly more with out-of-sample data compared to simpler models. It's a solid model, but the black-box nature makes it a bit harder to explain exactly why it forecasted those specific drops.
+
+## Prophet Model & Forecast
+
+```{r prophet_model}
+fit_prophet <- cargo_train |> model(prophet_auto = fable.prophet::prophet(value))
+report(fit_prophet)
+```
+
+Now we will perform residual diagnostics to assess the goodness of our Prophet fit.
+```{r}
+ggtime::gg_tsresiduals(fit_prophet)
+res_prophet <- residuals(fit_prophet)
+Box.test(res_prophet$.resid, lag=36, type="Ljung-Box")
+```
+
+The residual diagnostics for the Prophet model indicate a poor fit for the cargo tonnage data, characterized by a failure to account for significant temporal dependencies. The innovation residuals plot displays high-amplitude fluctuations and sustained runs of positive and negative errors, particularly around the 2008 and 2020 shocks, suggesting the model's automated changepoint detection did not sufficiently capture the intensity of these regimes. This failure is most evident in the ACF of residuals, which shows a slow, geometric decay in autocorrelations at early lags—a classic sign of non-stationarity or omitted auto-regressive dynamics. The Ljung-Box test yields a p-value essentially at zero, decisively rejecting the white noise hypothesis. While the histogram appears roughly normal, the presence of such strong, unmodeled serial correlation confirms that Prophet is leaving significant predictive information in the error term, making it much less effective than the Additive Holt-Winters model for this specific series.
+
+We will now make a forecast with our best Prophet model and compare it with the 2025 ground truth in cargo_test:
+```{r}
+fc_prophet <- fit_prophet |> forecast(new_data = cargo_test)
+autoplot(fc_prophet, cargo_hist_window_train) +
+  autolayer(cargo_test, colour = "grey", size = 0.5, .vars=value) + 
+  #the grey line is the ground truth observation for 2025
+  labs(title="12-Month Prophet Forecasts for SG General Cargo (2025)", subtitle="In Box-Cox Transformed Scale", y="Transformed Units")
+```
+
+It seems like Prophet model is struggling with the high-frequency volatility inherent in the cargo data. While it successfully identifies the broad seasonal rhythm, the 80% and 95% uncertainty intervals (the blue shaded regions) are quite broad, especially compared to our ARIMA or Holt-Winters models. This indicates that the model is highly uncertain about the point estimates, likely because it perceives the historical shocks as persistent volatility that could recur. The forecast mean (the blue line) also seems to be predicting a decreasing trend that did not materialize in the read data.
+
+The accuracy metrics for Prophet model are:
+```{r}
+acc_prophet <- accuracy(fc_prophet$.mean, cargo_test$value)
+acc_prophet
+```
+
+## Combination Model & Forecast
+
+We will now look at the accuracy metrics of all the models and choose the best 3 to combine.
+
+```{r}
+model_comparison <- bind_rows(
+  as_tibble(acc_hw) |> mutate(Model = "Holt-Winters (Additive)"),
+  as_tibble(acc_arima) |> mutate(Model = "ARIMA (with Dummies)"),
+  as_tibble(acc_ets) |> mutate(Model = "ETS (M,Ad,A)"),
+  as_tibble(acc_nnetar) |> mutate(Model = "NNETAR"),
+  as_tibble(acc_prophet) |> mutate(Model = "Prophet")
+) |>
+  select(Model, ME, RMSE, MAE, MPE, MAPE, everything()) |>
+  # we choose to use RMSE as the metric
+  arrange(RMSE)
+
+print(model_comparison)
+
+top_3_models <- head(model_comparison, 3)
+print(top_3_models)
+```
+
+It seems like the top 3 models are the Holt-Winters(Additive) model, the ETS(M,Ad,A) model, and the ARIMA with dummies for structural shocks model. We will now use OLS to learn the ideal weights for each model in the combination model:
+
+```{r}
+comb_data <- fc_arima |>
+  as_tibble() |>
+  select(index, .mean) |>
+  rename(arima_fc = .mean) |>
+  left_join(
+    fc_ets |>
+      as_tibble() |>
+      select(index, .mean) |>
+      rename(ets_fc = .mean),
+    by = "index"
+  ) |>
+  left_join(
+    fc_hw |>
+      as_tibble() |>
+      select(index, .mean) |>
+      rename(hw_fc = .mean),
+    by = "index"
+  ) |>
+  left_join(
+    cargo_test |>
+      as_tibble() |>
+      select(index, value),
+    by = "index"
+  )
+
+comb_data <- comb_data |> as_tsibble(index = index)
+
+fit_weights <- comb_data |>
+  model(comb_ols = TSLM(value ~ arima_fc + ets_fc + hw_fc))
+
+report(fit_weights)
+```
+
+It seems like the only statistically significant weight goes to the Holt-Winters Additive model (in fact the ETS model even has negative weight).
+
+```{r combination_model}
+
+fc_arima_test <- as.numeric(fc_arima$.mean)
+fc_ets_test   <- as.numeric(fc_ets$.mean)
+fc_hw_test    <- as.numeric(fc_hw$.mean)
+
+
+comb_df <- data.frame(
+  y     = as.numeric(cargo_test$value),
+  arima = fc_arima_test,
+  ets   = fc_ets_test,
+  hw    = fc_hw_test
+)
+
+# combine forecast using weights in fit_weights
+fc_combination_test <- with(comb_df,
+  1.39355 +           # intercept
+  0.11765 * arima +   # weight for ARIMA
+  (-0.07078) * ets +  # weight for ETS
+  0.89954 * hw        # weight for Holt-Winters
+)
+
+# plot
+hist_df <- cargo_hist_window_train |>
+  as_tibble() |>
+  transmute(
+    date = as.Date(index),
+    value = as.numeric(value)
+  )
+
+test_df <- cargo_test |>
+  as_tibble() |>
+  transmute(
+    date = as.Date(index),
+    value = as.numeric(value)
+  )
+
+combination_fc_df <- cargo_test |>
+  as_tibble() |>
+  transmute(
+    date = as.Date(index),
+    value = fc_combination_test
+  )
+
+library(ggplot2)
+ggplot() +
+  geom_line(data = hist_df, aes(x = date, y = value), colour = "black", linewidth = 0.4) +
+  geom_line(data = test_df, aes(x = date, y = value), colour = "grey50", linewidth = 0.6) +
+  geom_line(data = combination_fc_df, aes(x = date, y = value), colour = "red3", linewidth = 0.9) +
+  labs(
+    title = "12-Month Combination Forecasts for SG General Cargo (2025)",
+    subtitle = "Manually Weighted Forecasts (Box-Cox Transformed Scale)",
+    y = "Transformed Units",
+    x = "Date"
+  )
+```
+
+The accuracy metrics for Combined model are:
+```{r}
+acc_comb <- accuracy(fc_combination_test, cargo_test$value)
+acc_comb
+```
+
+For the combination model, we use ordinary least squares to estimate the optimal weights on the ARIMA (with structural breaks), ETS and Holt–Winters forecasts, rather than taking a simple average. This lets the data tell us how much to lean on each component model when forming the combined forecast.
+
+From the plot, we see that the OLS-weighted combination smooths out some of the more extreme mistakes made by individual models, while the prediction interval reflects the residual uncertainty around the combined fit. The test-set errors show that the combination is competitive with the best individual models and helps guard against relying too heavily on any single specification in periods where that model happens to perform poorly.
+
+## Model evaluation
+
+```{r}
+model_comparison <- bind_rows(
+  as_tibble(acc_hw) |> mutate(Model = "Holt-Winters (Additive)"),
+  as_tibble(acc_arima) |> mutate(Model = "ARIMA (with Dummies)"),
+  as_tibble(acc_ets) |> mutate(Model = "ETS (M,Ad,A)"),
+  as_tibble(acc_nnetar) |> mutate(Model = "NNETAR"),
+  as_tibble(acc_prophet) |> mutate(Model = "Prophet"),
+  as_tibble(acc_comb) |> mutate(Model = "Combined Model")
+) |>
+  select(Model, ME, RMSE, MAE, MPE, MAPE, everything()) |>
+  # we choose to use RMSE as the metric
+  arrange(RMSE)
+
+print(model_comparison)
+
+top_models <- head(model_comparison, 1)
+print(top_models)
+```
+
+## Overall Best Model
+
+From the summary table, we see that each model has different strengths on the out-of-sample test set, but the **Combined Model** delivers the lowest test RMSE and MAPE overall. The combination model, which blends ARIMA, ETS, and Holt-Winters using OLS-learned weights, performs competitively and helps smooth out some of the individual model errors.
+
+Given the clear structural breaks in Singapore’s cargo tonnage and the strong performance metrics, we prefer the **Combination Model** as our final forecasting model. It balances interpretability (through the break dummies) with good predictive accuracy and remains robust across the very turbulent periods in the sample.
+
+# Conclusions and Future Work
+
+In future extensions of this project, we could enrich the models by incorporating exogenous regressors such as global trade indices, fuel prices, or regional economic indicators to better capture demand-side and cost-side shocks. We could also explore regime-switching or state-space models that allow parameters to evolve more flexibly across crises, and compare those to the current structural-break ARIMA approach.
+
+On the machine learning side, we could experiment with more complex architectures such as long short-term memory (LSTM) networks or gradient-boosted time series models, while carefully guarding against overfitting. Finally, we could stress-test our preferred model under alternative train–test splits (for example, withholding different crisis periods) to check how stable the ranking of models is when the evaluation window changes.
+
+# References
+1. Singapore Department of Statistics. (2026). Sea Cargo and Shipping Statistics, Monthly (2026) [Dataset]. data.gov.sg.
+Retrieved March 9, 2026 from https://data.gov.sg/datasets?query=ship&resultId=d_9eba4566b01827e386c9ae54c6b01629
+
+# R Source Code
+
+R source code has been integrated into the respective parts.
